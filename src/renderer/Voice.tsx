@@ -60,6 +60,8 @@ interface VadNode {
 }
 
 interface AudioNodes {
+	context: AudioContext;
+	source: MediaStreamAudioSourceNode;
 	dummyAudioElement: HTMLAudioElement;
 	audioElement: HTMLAudioElement;
 	gain: GainNode;
@@ -80,6 +82,7 @@ interface ConnectionStuff {
 	overlaySocket?: typeof Socket;
 	stream?: MediaStream;
 	instream?: MediaStream;
+	audioContext?: AudioContext;
 
 	microphoneGain?: GainNode;
 	audioListener?: VadNode;
@@ -89,6 +92,7 @@ interface ConnectionStuff {
 	impostorRadio: boolean | null;
 	toggleMute: () => void;
 	toggleDeafen: () => void;
+	mobileNotifyTimeout?: number;
 }
 
 interface SocketError {
@@ -243,6 +247,7 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 	const [playerConfigs] = useState<playerConfigMap>(settingsRef.current.playerConfigMap);
 	const socketClientsRef = useRef(socketClients);
 	const [peerConnections, setPeerConnections] = useState<PeerConnections>({});
+	const peerConnectionsRef = useRef<PeerConnections>({});
 	const convolverBuffer = useRef<AudioBuffer | null>(null);
 	const playerSocketIdsRef = useRef<numberStringMap>({});
 	const classes = useStyles();
@@ -474,7 +479,7 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 				data: { mobileHostInfo: { isHostingMobile: true, isGameHost: hostRef.current.isHost } },
 			});
 		}
-		setTimeout(() => notifyMobilePlayers(), 5000);
+		connectionStuff.current.mobileNotifyTimeout = window.setTimeout(() => notifyMobilePlayers(), 5000);
 	}
 
 	function disconnectAudioHtmlElement(element: HTMLAudioElement) {
@@ -495,10 +500,13 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 			console.log('removing element..');
 			disconnectAudioHtmlElement(audioElements.current[peer].audioElement);
 			disconnectAudioHtmlElement(audioElements.current[peer].dummyAudioElement);
+			audioElements.current[peer].source.disconnect();
 			audioElements.current[peer].pan.disconnect();
 			audioElements.current[peer].gain.disconnect();
 			// if (audioElements.current[peer].reverbGain != null) audioElements.current[peer].reverbGain?.disconnect();
 			if (audioElements.current[peer].reverb != null) audioElements.current[peer].reverb?.disconnect();
+			audioElements.current[peer].muffle?.disconnect();
+			audioElements.current[peer].context.close().catch(console.error);
 			delete audioElements.current[peer];
 		}
 	}
@@ -516,14 +524,15 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 
 	function disconnectPeer(peer: string) {
 		console.log('Disconnect peer: ', peer);
-		const connection = peerConnections[peer];
+		const connection = peerConnectionsRef.current[peer];
 		if (!connection) {
 			return;
 		}
 		connection.destroy();
 		setPeerConnections((connections) => {
-			delete connections[peer];
-			return connections;
+			const next = { ...connections };
+			delete next[peer];
+			return next;
 		});
 		disconnectAudioElement(peer);
 	}
@@ -634,6 +643,10 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 	}, [socketClients]);
 
 	useEffect(() => {
+		peerConnectionsRef.current = peerConnections;
+	}, [peerConnections]);
+
+	useEffect(() => {
 		if (
 			connectionStuff.current?.microphoneGain?.gain &&
 			(settingsRef.current.microphoneGainEnabled || settingsRef.current.micSensitivityEnabled)
@@ -649,6 +662,70 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 			}
 		}
 	}, [settings.microphoneGain, settings.micSensitivity]);
+
+	useEffect(() => {
+		Object.values(audioElements.current).forEach(({ audioElement }) => {
+			if (settings.speaker.toLowerCase() !== 'default') {
+				(audioElement as ExtendedAudioElement).setSinkId(settings.speaker).catch(console.error);
+			}
+		});
+	}, [settings.speaker]);
+
+	useEffect(() => {
+		if (!connectionStuff.current.instream) return;
+		const cur = settingsRef.current;
+		connectionStuff.current.audioListener?.destroy();
+		connectionStuff.current.instream?.getTracks().forEach((t) => t.stop());
+		connectionStuff.current.audioContext?.close();
+
+		const audioConstraints: MediaTrackConstraintSet = {
+			deviceId: (undefined as unknown) as string,
+			autoGainControl: false,
+			channelCount: 2,
+			echoCancellation: cur.echoCancellation,
+			latency: 0,
+			noiseSuppression: cur.noiseSuppression,
+		};
+		if (cur.microphone.toLowerCase() !== 'default') audioConstraints.deviceId = cur.microphone;
+
+		navigator.mediaDevices.getUserMedia({ video: false, audio: audioConstraints }).then(async (inStream) => {
+			let stream = inStream;
+			const ac = new AudioContext();
+			connectionStuff.current.audioContext = ac;
+			let microphoneGain: GainNode | undefined;
+			const micSource = ac.createMediaStreamSource(inStream);
+			if (cur.microphoneGainEnabled || cur.micSensitivityEnabled) {
+				microphoneGain = ac.createGain();
+				const destination = ac.createMediaStreamDestination();
+				micSource.connect(microphoneGain);
+				microphoneGain.gain.value = cur.microphoneGainEnabled ? cur.microphoneGain / 100 : 1;
+				microphoneGain.connect(destination);
+				connectionStuff.current.microphoneGain = microphoneGain;
+				stream = destination.stream;
+			}
+
+			connectionStuff.current.stream = stream;
+			connectionStuff.current.instream = inStream;
+
+			inStream.getAudioTracks()[0].enabled =
+				!connectionStuff.current.deafened &&
+				!connectionStuff.current.muted &&
+				connectionStuff.current.pushToTalkMode !== pushToTalkOptions.PUSH_TO_TALK;
+
+			// Replace the audio track in all existing peer connections
+			const newTrack = stream.getAudioTracks()[0];
+			if (newTrack) {
+				Object.values(peerConnectionsRef.current).forEach((peer: any) => {
+					try {
+						const sender = peer._pc?.getSenders().find((s: RTCRtpSender) => s.track?.kind === 'audio');
+						sender?.replaceTrack(newTrack).catch(console.error);
+					} catch (e) {
+						console.error('Failed to replace mic track for peer:', e);
+					}
+				});
+			}
+		}).catch(console.error);
+	}, [settings.microphone]);
 
 	const updateLobby = () => {
 		console.log(gameState);
@@ -733,7 +810,7 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 			const context = new AudioContext();
 			convolverBuffer.current = await context.decodeAudioData(reverbOgx);
 			await context.close();
-		})();
+		})().catch(console.error);
 	}, []);
 
 	useEffect(() => {
@@ -860,6 +937,7 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 		.then(async (inStream) => {
 			let stream = inStream;
 			const ac = new AudioContext();
+			connectionStuff.current.audioContext = ac;
 			let microphoneGain: GainNode | undefined;
 			const source = ac.createMediaStreamSource(inStream);
 			if (settings.microphoneGainEnabled || settings.micSensitivityEnabled) {
@@ -954,7 +1032,7 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 				setOtherVAD({});
 				setOtherTalking({});
 				if (lobbyCode === 'MENU') {
-					Object.keys(peerConnections).forEach((k) => {
+					Object.keys(peerConnectionsRef.current).forEach((k) => {
 						disconnectPeer(k);
 					});
 					setSocketClients({});
@@ -1024,7 +1102,7 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 					pan.connect(gain);
 
 					const reverb = context.createConvolver();
-					reverb.buffer = convolverBuffer.current;
+					if (convolverBuffer.current) reverb.buffer = convolverBuffer.current;
 					const destination: AudioNode = dest;
 					// if (settingsRef.current.vadEnabled) {
 					// 	VAD(context, gain, undefined, {
@@ -1044,6 +1122,8 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 
 
 					audioElements.current[peer] = {
+						context,
+						source,
 						dummyAudioElement: dummyAudio,
 						audioElement: audio,
 						gain,
@@ -1064,7 +1144,13 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 				});
 
 				connection.on('data', (data) => {
-					const parsedData = JSON.parse(data);
+					let parsedData: any;
+					try {
+						parsedData = JSON.parse(data);
+					} catch (e) {
+						console.error('Failed to parse peer data from', peer, e);
+						return;
+					}
 					if (parsedData.hasOwnProperty('impostorRadio')) {
 						const clientId = socketClientsRef.current[peer]?.clientId;
 						if (impostorRadioClientId.current === -1 && parsedData['impostorRadio']) {
@@ -1084,9 +1170,9 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 					console.log('Disconnected from', peer, 'Initiator:', initiator);
 					disconnectPeer(peer);
 				});
-				connection.on('error', () => {
-					console.log('ONERROR');
-					/*empty*/
+				connection.on('error', (err: Error) => {
+					console.error('Peer connection error for', peer, err);
+					disconnectPeer(peer);
 				});
 				return connection;
 			}
@@ -1115,8 +1201,8 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 					return;
 				}
 				if (data.hasOwnProperty('type')) {
-					if (peerConnections[from] && data.type !== 'offer') {
-						connection = peerConnections[from];
+					if (peerConnectionsRef.current[from] && data.type !== 'offer') {
+						connection = peerConnectionsRef.current[from];
 					} else {
 						connection = createPeerConnection(from, false, client);
 					}
@@ -1139,9 +1225,16 @@ const Voice: React.FC<VoiceProps> = function ({ t, error: initialError }: VoiceP
 			Object.keys(peerConnections).forEach((k) => {
 				disconnectPeer(k);
 			});
+			window.clearTimeout(connectionStuff.current.mobileNotifyTimeout);
+			connectionStuff.current.audioContext?.close();
+			connectionStuff.current.instream?.getTracks().forEach((t) => t.stop());
 			connectionStuff.current.socket?.close();
 
 			audioListener?.destroy();
+			ipcRenderer.removeListener(IpcRendererMessages.TOGGLE_DEAFEN, connectionStuff.current.toggleDeafen);
+			ipcRenderer.removeListener(IpcRendererMessages.TOGGLE_MUTE, connectionStuff.current.toggleMute);
+			ipcRenderer.removeAllListeners(IpcRendererMessages.IMPOSTOR_RADIO);
+			ipcRenderer.removeAllListeners(IpcRendererMessages.PUSH_TO_TALK);
 		};
 		// })();
 	}, []);

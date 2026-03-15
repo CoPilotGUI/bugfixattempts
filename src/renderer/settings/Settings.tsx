@@ -1,4 +1,4 @@
-import React, { ReactChild, useCallback, useContext, useEffect, useReducer, useState } from 'react';
+import React, { ReactChild, useCallback, useContext, useEffect, useState } from 'react';
 import { SettingsContext, GameStateContext, HostSettingsContext } from '../contexts';
 import MicrophoneSoundBar from './MicrophoneSoundBar';
 import TestSpeakersButton from './TestSpeakersButton';
@@ -203,8 +203,7 @@ const Settings: React.FC<SettingsProps> = function ({ t, open, onClose }: Settin
 	}, [settings.enableOverlay]);
 
 	const [devices, setDevices] = useState<MediaDevice[]>([]);
-	const [_, updateDevices] = useReducer((state) => state + 1, 0);
-	useEffect(() => {
+	const updateDevices = () =>
 		navigator.mediaDevices.enumerateDevices().then((devices) =>
 			setDevices(
 				devices.map((d) => {
@@ -223,7 +222,11 @@ const Settings: React.FC<SettingsProps> = function ({ t, open, onClose }: Settin
 				})
 			)
 		);
-	}, [_]);
+	useEffect(() => {
+		updateDevices();
+		navigator.mediaDevices.addEventListener('devicechange', updateDevices);
+		return () => navigator.mediaDevices.removeEventListener('devicechange', updateDevices);
+	}, []);
 
 	const setShortcut = (ev: React.KeyboardEvent, shortcut: keyof ISettings) => {
 		let k = ev.key;
